@@ -73,6 +73,120 @@ class MedicalImageAnalysisSystem:
         
         self.database = AnalysisDatabase(self.config.DB_PATH)
     
+    def _get_layer_semantics(self, num_layers: int) -> List[Dict]:
+        """
+        获取MABA网络各层的语义描述
+        
+        Args:
+            num_layers: 层数
+            
+        Returns:
+            每层的语义描述列表
+        """
+        semantics = []
+        
+        for layer_idx in range(num_layers):
+            # 根据层位置确定语义类型
+            if num_layers == 1:
+                # 只有一层
+                layer_type = 'integrated'
+                description = '综合注意力（边缘、纹理、病灶区域）'
+            elif layer_idx < num_layers // 3:
+                # 前1/3层：浅层
+                layer_type = 'shallow'
+                description = '浅层注意力 - 关注边缘、纹理等低级特征'
+            elif layer_idx < 2 * num_layers // 3:
+                # 中间1/3层：中层
+                layer_type = 'middle'
+                description = '中层注意力 - 关注组织结构、边界等中级特征'
+            else:
+                # 后1/3层：深层
+                layer_type = 'deep'
+                description = '深层注意力 - 关注病灶区域、异常等高级特征'
+            
+            semantics.append({
+                'layer_idx': layer_idx,
+                'type': layer_type,
+                'description': description,
+                'weight': self._get_layer_weight(layer_idx, num_layers, layer_type)
+            })
+        
+        return semantics
+    
+    def _get_layer_weight(
+        self,
+        layer_idx: int,
+        num_layers: int,
+        layer_type: str
+    ) -> float:
+        """
+        获取层的权重（用于融合热力图
+        
+        Args:
+            layer_idx: 层索引
+            num_layers: 总层数
+            layer_type: 层类型
+            
+        Returns:
+            权重值
+        """
+        if layer_type == 'shallow':
+            # 浅层权重较低，但仍有价值
+            return 0.2
+        elif layer_type == 'middle':
+            # 中层权重适中
+            return 0.3
+        elif layer_type == 'deep':
+            # 深层权重较高（关注病灶区域
+            return 0.5
+        else:
+            # 综合层
+            return 1.0
+    
+    def _generate_fused_heatmap(
+        self,
+        heatmaps: List[np.ndarray],
+        layer_semantics: List[Dict]
+    ) -> np.ndarray:
+        """
+        生成融合热力图
+        
+        采用加权融合策略：
+        - 浅层（边缘纹理）：较低权重
+        - 中层（组织结构）：中等权重
+        - 深层（病灶区域）：较高权重
+        
+        Args:
+            heatmaps: 各层热力图列表
+            layer_semantics: 各层语义描述
+            
+        Returns:
+            融合后的热力图
+        """
+        if not heatmaps:
+            return np.array([])
+        
+        if len(heatmaps) == 1:
+            return heatmaps[0]
+        
+        # 加权融合
+        fused = np.zeros_like(heatmaps[0], dtype=np.float32)
+        total_weight = 0.0
+        
+        for heatmap, semantics in zip(heatmaps, layer_semantics):
+            weight = semantics['weight']
+            fused += heatmap * weight
+            total_weight += weight
+        
+        # 归一化
+        if total_weight > 0:
+            fused = fused / total_weight
+        
+        # 确保值在 [0, 1] 范围内
+        fused = np.clip(fused, 0, 1)
+        
+        return fused
+    
     def analyze_image(
         self,
         image_path: str,
@@ -157,29 +271,82 @@ class MedicalImageAnalysisSystem:
             )
             print(f"检测到 {len(lesions)} 个病灶")
         
-        # 6. 生成注意力热力图
-        heatmap_overlay = None
+        # 6. 生成注意力热力图 - 多层语义分析
+        all_heatmap_paths = []
+        all_heatmap_info = []
+        fused_heatmap_path = None
         heatmap_path = None
+        
         if generate_heatmap and attention_weights:
-            print("生成注意力热力图...")
-            heatmaps = self.heatmap_generator.visualize_attention(
-                preprocessed_image,
-                attention_weights,
-                show_plot=False
-            )
+            print("生成多层注意力热力图...")
             
-            # 保存热力图
-            if save_results:
-                image_name = os.path.splitext(os.path.basename(image_path))[0]
-                heatmap_path = os.path.join(
-                    self.config.OUTPUT_DIR,
-                    f"{image_name}_heatmap.png"
+            # 定义每层的语义描述
+            num_layers = len(attention_weights)
+            layer_semantics = self._get_layer_semantics(num_layers)
+            
+            # 生成所有层的热力图
+            heatmaps = []
+            for layer_idx in range(num_layers):
+                # 提取该层的注意力权重
+                attn_matrix = self.heatmap_generator.extract_attention_weights(
+                    attention_weights,
+                    layer_idx=layer_idx
                 )
+                
+                # 转换为热力图
+                heatmap = self.heatmap_generator.attention_to_heatmap(
+                    attn_matrix,
+                    target_size=preprocessed_image.shape[:2],
+                    patch_size=16
+                )
+                heatmaps.append(heatmap)
+                
+                # 保存该层的热力图
+                if save_results:
+                    image_name = os.path.splitext(os.path.basename(image_path))[0]
+                    layer_info = layer_semantics[layer_idx]
+                    
+                    layer_heatmap_path = os.path.join(
+                        self.config.OUTPUT_DIR,
+                        f"{image_name}_heatmap_layer_{layer_idx + 1}_{layer_info['type']}.png"
+                    )
+                    
+                    self.heatmap_generator.save_heatmap(
+                        heatmap,
+                        layer_heatmap_path,
+                        image=preprocessed_image
+                    )
+                    
+                    all_heatmap_paths.append(layer_heatmap_path)
+                    all_heatmap_info.append({
+                        'layer_idx': layer_idx + 1,
+                        'type': layer_info['type'],
+                        'description': layer_info['description'],
+                        'path': layer_heatmap_path
+                    })
+                    
+                    print(f"  第 {layer_idx + 1} 层热力图已保存: {layer_info['type']} - {layer_info['description']}")
+            
+            # 生成融合热力图（综合多层信息
+            if heatmaps and save_results:
+                print("生成融合热力图（综合多层注意力信息）...")
+                fused_heatmap = self._generate_fused_heatmap(heatmaps, layer_semantics)
+                
+                image_name = os.path.splitext(os.path.basename(image_path))[0]
+                fused_heatmap_path = os.path.join(
+                    self.config.OUTPUT_DIR,
+                    f"{image_name}_heatmap_fused.png"
+                )
+                
                 self.heatmap_generator.save_heatmap(
-                    heatmaps[-1] if heatmaps else np.zeros_like(preprocessed_image),
-                    heatmap_path,
+                    fused_heatmap,
+                    fused_heatmap_path,
                     image=preprocessed_image
                 )
+                
+                # 融合热力图作为默认的热力图路径
+                heatmap_path = fused_heatmap_path
+                print(f"  融合热力图已保存: {fused_heatmap_path}")
         
         # 7. 生成标注图像
         annotated_image = None
@@ -229,6 +396,20 @@ class MedicalImageAnalysisSystem:
                     'min_intensity': lesion.min_intensity
                 })
             
+            # 按类型分类热力图路径
+            shallow_paths = []
+            middle_paths = []
+            deep_paths = []
+            
+            for info in all_heatmap_info:
+                layer_type = info['type']
+                if layer_type == 'shallow':
+                    shallow_paths.append(info['path'])
+                elif layer_type == 'middle':
+                    middle_paths.append(info['path'])
+                elif layer_type == 'deep':
+                    deep_paths.append(info['path'])
+            
             record_id = self.database.save_analysis_record(
                 image_path=image_path,
                 image_size=original_size,
@@ -239,7 +420,12 @@ class MedicalImageAnalysisSystem:
                 segmentation_result_path=segmentation_path,
                 heatmap_path=heatmap_path,
                 annotated_image_path=annotated_path,
-                lesions=lesion_data
+                lesions=lesion_data,
+                fused_heatmap_path=fused_heatmap_path,
+                shallow_heatmap_paths=shallow_paths if shallow_paths else None,
+                middle_heatmap_paths=middle_paths if middle_paths else None,
+                deep_heatmap_paths=deep_paths if deep_paths else None,
+                all_heatmap_info=all_heatmap_info if all_heatmap_info else None
             )
         
         # 构建结果字典
@@ -260,10 +446,21 @@ class MedicalImageAnalysisSystem:
             ],
             'lesion_report': lesion_report,
             'segmentation_path': segmentation_path,
-            'heatmap_path': heatmap_path,
+            'heatmap_path': heatmap_path,  # 默认是融合热力图
+            'fused_heatmap_path': fused_heatmap_path,
+            'all_heatmap_info': all_heatmap_info,
             'annotated_path': annotated_path,
             'record_id': record_id
         }
+        
+        # 添加按类型分类的热力图路径
+        if all_heatmap_info:
+            for info in all_heatmap_info:
+                layer_type = info['type']
+                path_key = f'{layer_type}_heatmap_path'
+                if path_key not in result:
+                    result[path_key] = []
+                result[path_key].append(info['path'])
         
         print("分析完成!")
         return result

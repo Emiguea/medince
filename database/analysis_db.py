@@ -34,6 +34,28 @@ class AnalysisDatabase:
         finally:
             conn.close()
     
+    def _add_column_if_not_exists(
+        self,
+        cursor: sqlite3.Cursor,
+        table_name: str,
+        column_name: str,
+        column_type: str
+    ):
+        """
+        如果列不存在则添加列
+        
+        Args:
+            cursor: 数据库游标
+            table_name: 表名
+            column_name: 列名
+            column_type: 列类型
+        """
+        try:
+            cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+        except sqlite3.OperationalError:
+            # 列已存在，忽略错误
+            pass
+    
     def _create_tables(self):
         """
         创建数据库表
@@ -61,6 +83,13 @@ class AnalysisDatabase:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+            
+            # 添加新字段（用于支持多层热力图
+            self._add_column_if_not_exists(cursor, 'analysis_records', 'fused_heatmap_path', 'TEXT')
+            self._add_column_if_not_exists(cursor, 'analysis_records', 'shallow_heatmap_paths', 'TEXT')
+            self._add_column_if_not_exists(cursor, 'analysis_records', 'middle_heatmap_paths', 'TEXT')
+            self._add_column_if_not_exists(cursor, 'analysis_records', 'deep_heatmap_paths', 'TEXT')
+            self._add_column_if_not_exists(cursor, 'analysis_records', 'all_heatmap_info', 'TEXT')
             
             # 病灶详情表
             cursor.execute('''
@@ -118,7 +147,12 @@ class AnalysisDatabase:
         heatmap_path: Optional[str] = None,
         annotated_image_path: Optional[str] = None,
         notes: Optional[str] = None,
-        lesions: Optional[List[Dict]] = None
+        lesions: Optional[List[Dict]] = None,
+        fused_heatmap_path: Optional[str] = None,
+        shallow_heatmap_paths: Optional[List[str]] = None,
+        middle_heatmap_paths: Optional[List[str]] = None,
+        deep_heatmap_paths: Optional[List[str]] = None,
+        all_heatmap_info: Optional[List[Dict]] = None
     ) -> int:
         """
         保存分析记录
@@ -132,10 +166,15 @@ class AnalysisDatabase:
             num_lesions: 病灶数量
             total_lesion_area: 总病灶面积
             segmentation_result_path: 分割结果路径
-            heatmap_path: 热力图路径
+            heatmap_path: 热力图路径（默认是融合热力图
             annotated_image_path: 标注图像路径
             notes: 备注
             lesions: 病灶详情列表
+            fused_heatmap_path: 融合热力图路径
+            shallow_heatmap_paths: 浅层热力图路径列表
+            middle_heatmap_paths: 中层热力图路径列表
+            deep_heatmap_paths: 深层热力图路径列表
+            all_heatmap_info: 所有热力图信息列表
             
         Returns:
             记录ID
@@ -147,6 +186,12 @@ class AnalysisDatabase:
         if image_size is not None:
             image_size_str = f"{image_size[0]},{image_size[1]}"
         
+        # 转换列表为JSON字符串
+        shallow_json = json.dumps(shallow_heatmap_paths) if shallow_heatmap_paths else None
+        middle_json = json.dumps(middle_heatmap_paths) if middle_heatmap_paths else None
+        deep_json = json.dumps(deep_heatmap_paths) if deep_heatmap_paths else None
+        all_info_json = json.dumps(all_heatmap_info) if all_heatmap_info else None
+        
         with self._get_connection() as conn:
             cursor = conn.cursor()
             
@@ -156,13 +201,15 @@ class AnalysisDatabase:
                     image_path, image_name, image_size, model_name,
                     dice_score, num_lesions, total_lesion_area,
                     segmentation_result_path, heatmap_path, annotated_image_path,
-                    notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    notes, fused_heatmap_path, shallow_heatmap_paths,
+                    middle_heatmap_paths, deep_heatmap_paths, all_heatmap_info
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 image_path, image_name, image_size_str, model_name,
                 dice_score, num_lesions, total_lesion_area,
                 segmentation_result_path, heatmap_path, annotated_image_path,
-                notes
+                notes, fused_heatmap_path, shallow_json,
+                middle_json, deep_json, all_info_json
             ))
             
             analysis_id = cursor.lastrowid
@@ -216,6 +263,31 @@ class AnalysisDatabase:
                 return None
             
             record = dict(row)
+            
+            # 解析JSON字段
+            if record.get('shallow_heatmap_paths'):
+                try:
+                    record['shallow_heatmap_paths'] = json.loads(record['shallow_heatmap_paths'])
+                except:
+                    record['shallow_heatmap_paths'] = None
+            
+            if record.get('middle_heatmap_paths'):
+                try:
+                    record['middle_heatmap_paths'] = json.loads(record['middle_heatmap_paths'])
+                except:
+                    record['middle_heatmap_paths'] = None
+            
+            if record.get('deep_heatmap_paths'):
+                try:
+                    record['deep_heatmap_paths'] = json.loads(record['deep_heatmap_paths'])
+                except:
+                    record['deep_heatmap_paths'] = None
+            
+            if record.get('all_heatmap_info'):
+                try:
+                    record['all_heatmap_info'] = json.loads(record['all_heatmap_info'])
+                except:
+                    record['all_heatmap_info'] = None
             
             # 获取病灶详情
             cursor.execute('''
