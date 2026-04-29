@@ -451,8 +451,8 @@ class ReportGenerator:
                 elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
                     lesion.bounding_box = tuple(bbox)
             
-            lesion.size_width = self._pixels_to_mm(lesion.bounding_box[2])
-            lesion.size_height = self._pixels_to_mm(lesion.bounding_box[3])
+            lesion.size_width = self._pixels_to_mm_x(lesion.bounding_box[2])
+            lesion.size_height = self._pixels_to_mm_y(lesion.bounding_box[3])
             
             lesion.area = lesion_data.get('area', 0)
             lesion.volume = self._calculate_volume(lesion.area)
@@ -813,9 +813,24 @@ class ReportGenerator:
         
         return '\n\n'.join(parts)
     
-    def _pixels_to_mm(self, pixels: int) -> float:
+    def _pixels_to_mm(self, pixels: int, axis: int = 0) -> float:
         """
         像素转换为毫米
+        
+        Args:
+            pixels: 像素数
+            axis: 轴方向 (0=X方向, 1=Y方向)
+            
+        Returns:
+            毫米数
+        """
+        if axis not in [0, 1]:
+            raise ValueError("axis must be 0 (X) or 1 (Y)")
+        return pixels * self.pixel_spacing[axis]
+    
+    def _pixels_to_mm_x(self, pixels: int) -> float:
+        """
+        X方向像素转换为毫米（水平方向，列间距）
         
         Args:
             pixels: 像素数
@@ -824,6 +839,18 @@ class ReportGenerator:
             毫米数
         """
         return pixels * self.pixel_spacing[0]
+    
+    def _pixels_to_mm_y(self, pixels: int) -> float:
+        """
+        Y方向像素转换为毫米（垂直方向，行间距）
+        
+        Args:
+            pixels: 像素数
+            
+        Returns:
+            毫米数
+        """
+        return pixels * self.pixel_spacing[1]
     
     def _pixels_to_cm2(self, pixels: int) -> float:
         """
