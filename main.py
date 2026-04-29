@@ -1,7 +1,7 @@
 import os
 import argparse
 import numpy as np
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Any
 import cv2
 
 from config import Config
@@ -11,6 +11,22 @@ from segmenter import Segmenter
 from visualization import AttentionHeatmap
 from annotation import LesionAnnotator, LesionInfo
 from database import AnalysisDatabase
+
+from reporting import (
+    ReportGenerator,
+    StructuredReport,
+    get_chest_ct_template,
+    get_abdomen_ct_template,
+    get_neuro_mri_template,
+    get_default_template
+)
+from quality_control import (
+    QualityController,
+    ConsistencyChecker,
+    MockPACSConnector,
+    AlertLevel,
+    AlertType
+)
 
 
 class MedicalImageAnalysisSystem:
@@ -35,10 +51,8 @@ class MedicalImageAnalysisSystem:
         """
         self.config = config or Config()
         
-        # 创建必要的目录
         self.config.create_directories()
         
-        # 初始化组件
         self.preprocessor = ImagePreprocessor(
             target_size=self.config.IMAGE_SIZE
         )
@@ -54,11 +68,9 @@ class MedicalImageAnalysisSystem:
             learning_rate=self.config.LEARNING_RATE
         )
         
-        # 加载预训练模型
         if model_path and os.path.exists(model_path):
             self.segmenter.load_model(model_path)
         else:
-            # 尝试加载默认模型
             default_model_path = os.path.join(self.config.WEIGHTS_DIR, 'best_model.pth')
             if os.path.exists(default_model_path):
                 self.segmenter.load_model(default_model_path)
@@ -72,6 +84,60 @@ class MedicalImageAnalysisSystem:
         )
         
         self.database = AnalysisDatabase(self.config.DB_PATH)
+        
+        self._init_report_generator()
+        self._init_quality_controller()
+    
+    def _init_report_generator(self):
+        """
+        初始化报告生成器
+        """
+        template_type = self.config.DEFAULT_REPORT_TEMPLATE
+        template_map = {
+            'chest_ct': get_chest_ct_template(),
+            'abdomen_ct': get_abdomen_ct_template(),
+            'neuro_mri': get_neuro_mri_template(),
+            'default': get_default_template()
+        }
+        template = template_map.get(template_type, get_default_template())
+        
+        self.report_generator = ReportGenerator(
+            template=template,
+            pixel_spacing=self.config.PIXEL_SPACING,
+            slice_thickness=self.config.SLICE_THICKNESS,
+            study_type=self.config.DEFAULT_STUDY_TYPE,
+            anatomical_region=self.config.DEFAULT_ANATOMICAL_REGION
+        )
+    
+    def _init_quality_controller(self):
+        """
+        初始化质量控制器
+        """
+        self.pacs_connector = None
+        if self.config.PACS_USE_MOCK:
+            self.pacs_connector = MockPACSConnector(
+                ae_title=self.config.PACS_AE_TITLE,
+                pacs_ae_title=self.config.PACS_SERVER_AE_TITLE,
+                pacs_host=self.config.PACS_HOST,
+                pacs_port=self.config.PACS_PORT
+            )
+        
+        self.consistency_checker = ConsistencyChecker(
+            location_overlap_threshold=self.config.LOCATION_OVERLAP_THRESHOLD,
+            size_error_threshold=self.config.MEASUREMENT_ERROR_THRESHOLD,
+            min_lesion_area=self.config.MIN_LESION_AREA,
+            pixel_spacing=self.config.PIXEL_SPACING
+        )
+        
+        self.quality_controller = QualityController(
+            pacs_connector=self.pacs_connector,
+            consistency_checker=self.consistency_checker,
+            measurement_error_threshold=self.config.MEASUREMENT_ERROR_THRESHOLD,
+            auto_block_on_critical=self.config.AUTO_BLOCK_ON_CRITICAL,
+            auto_block_on_measurement_error=self.config.AUTO_BLOCK_ON_MEASUREMENT_ERROR,
+            auto_block_on_missing_lesion=self.config.AUTO_BLOCK_ON_MISSING_LESION,
+            min_lesion_area_for_blocking=self.config.MIN_LESION_AREA_FOR_BLOCKING
+        )
     
     def _get_layer_semantics(self, num_layers: int) -> List[Dict]:
         """
@@ -672,6 +738,282 @@ class MedicalImageAnalysisSystem:
         )
         
         return metrics
+    
+    def generate_report(
+        self,
+        analysis_result: Dict,
+        patient_info: Optional[Dict] = None,
+        study_info: Optional[Dict] = None,
+        template_type: Optional[str] = None,
+        save_to_database: bool = True,
+        save_to_file: bool = True
+    ) -> Dict:
+        """
+        生成结构化医学影像报告
+        
+        Args:
+            analysis_result: 图像分析结果
+            patient_info: 患者信息
+            study_info: 检查信息
+            template_type: 报告模板类型
+            save_to_database: 是否保存到数据库
+            save_to_file: 是否保存到文件
+            
+        Returns:
+            报告数据字典
+        """
+        print("生成结构化报告...")
+        
+        if template_type:
+            self.report_generator.set_template(template_type)
+        
+        lesions = analysis_result.get('lesions', [])
+        image_path = analysis_result.get('image_path', '')
+        original_size = analysis_result.get('original_size', (0, 0))
+        
+        image_info = {
+            'path': image_path,
+            'size': original_size
+        }
+        
+        heatmap_paths = []
+        if analysis_result.get('heatmap_path'):
+            heatmap_paths.append(analysis_result['heatmap_path'])
+        if analysis_result.get('fused_heatmap_path'):
+            heatmap_paths.append(analysis_result['fused_heatmap_path'])
+        
+        structured_report = self.report_generator.generate_report(
+            lesions_data=lesions,
+            image_info=image_info,
+            patient_info=patient_info,
+            study_info=study_info,
+            heatmap_paths=heatmap_paths,
+            visualization_paths=[analysis_result.get('annotated_path')] if analysis_result.get('annotated_path') else None
+        )
+        
+        report_data = structured_report.to_dict()
+        
+        if save_to_database:
+            analysis_id = analysis_result.get('record_id')
+            report_db_id = self.database.save_report(
+                report_data=report_data,
+                analysis_id=analysis_id
+            )
+            report_data['report_db_id'] = report_db_id
+            print(f"报告已保存到数据库，ID: {report_db_id}")
+        
+        if save_to_file:
+            image_name = os.path.splitext(os.path.basename(image_path))[0]
+            base_path = os.path.join(self.config.REPORTS_DIR, image_name)
+            
+            structured_report.save(
+                file_path=base_path,
+                save_json=True,
+                save_text=True
+            )
+            print(f"报告已保存到文件: {base_path}.txt, {base_path}.json")
+        
+        print("报告生成完成!")
+        return report_data
+    
+    def perform_quality_check(
+        self,
+        analysis_result: Dict,
+        report_data: Optional[Dict] = None,
+        reported_lesions: Optional[List[Dict]] = None,
+        connect_to_pacs: bool = False,
+        save_to_database: bool = True
+    ) -> Dict:
+        """
+        执行质量检查
+        
+        Args:
+            analysis_result: 图像分析结果
+            report_data: 报告数据（可选）
+            reported_lesions: 报告中描述的病灶列表（用于一致性校验）
+            connect_to_pacs: 是否连接PACS系统
+            save_to_database: 是否保存到数据库
+            
+        Returns:
+            质量检查结果字典
+        """
+        print("执行质量检查...")
+        
+        detected_lesions = analysis_result.get('lesions', [])
+        image_size = analysis_result.get('original_size', (0, 0))
+        
+        image_info = {
+            'size': image_size,
+            'path': analysis_result.get('image_path', '')
+        }
+        
+        if reported_lesions is None and report_data:
+            reported_lesions = report_data.get('lesions', [])
+        
+        if reported_lesions is None:
+            reported_lesions = detected_lesions
+        
+        quality_result = self.quality_controller.perform_quality_check(
+            detected_lesions=detected_lesions,
+            report_lesions=reported_lesions,
+            image_info=image_info,
+            connect_to_pacs=connect_to_pacs,
+            validate_report=True
+        )
+        
+        quality_data = quality_result.to_dict()
+        
+        if quality_result.alerts:
+            print("\n" + "="*50)
+            print("质量检查警告:")
+            print(self.quality_controller.format_alerts_for_display(quality_result))
+        
+        if not quality_result.can_proceed:
+            print(f"\n⚠️ 报告已被自动拦截！原因: {quality_result.block_reason}")
+        
+        if save_to_database:
+            analysis_id = analysis_result.get('record_id')
+            report_db_id = report_data.get('report_db_id') if report_data else None
+            
+            quality_check_id = self.database.save_quality_check(
+                quality_data=quality_data,
+                analysis_id=analysis_id,
+                report_db_id=report_db_id
+            )
+            quality_data['quality_check_db_id'] = quality_check_id
+            print(f"质量检查记录已保存到数据库，ID: {quality_check_id}")
+        
+        print("质量检查完成!")
+        return quality_data
+    
+    def analyze_with_report(
+        self,
+        image_path: str,
+        patient_info: Optional[Dict] = None,
+        study_info: Optional[Dict] = None,
+        template_type: Optional[str] = None,
+        reported_lesions: Optional[List[Dict]] = None,
+        connect_to_pacs: bool = False,
+        save_results: bool = True,
+        generate_heatmap: bool = True,
+        annotate_lesions: bool = True,
+        ground_truth_mask: Optional[str] = None,
+        save_to_database: bool = True
+    ) -> Dict:
+        """
+        执行完整的图像分析流程：分析 + 报告生成 + 质量检查
+        
+        Args:
+            image_path: 图像路径
+            patient_info: 患者信息
+            study_info: 检查信息
+            template_type: 报告模板类型
+            reported_lesions: 报告中描述的病灶列表（用于一致性校验）
+            connect_to_pacs: 是否连接PACS系统
+            save_results: 是否保存结果
+            generate_heatmap: 是否生成热力图
+            annotate_lesions: 是否标注病灶
+            ground_truth_mask: 真实掩膜路径
+            save_to_database: 是否保存到数据库
+            
+        Returns:
+            完整结果字典，包含分析、报告和质量检查结果
+        """
+        print("="*60)
+        print("开始完整分析流程")
+        print("="*60)
+        
+        analysis_result = self.analyze_image(
+            image_path=image_path,
+            save_results=save_results,
+            generate_heatmap=generate_heatmap,
+            annotate_lesions=annotate_lesions,
+            ground_truth_mask=ground_truth_mask,
+            save_to_database=save_to_database
+        )
+        
+        report_result = self.generate_report(
+            analysis_result=analysis_result,
+            patient_info=patient_info,
+            study_info=study_info,
+            template_type=template_type,
+            save_to_database=save_to_database,
+            save_to_file=save_results
+        )
+        
+        quality_result = self.perform_quality_check(
+            analysis_result=analysis_result,
+            report_data=report_result,
+            reported_lesions=reported_lesions,
+            connect_to_pacs=connect_to_pacs,
+            save_to_database=save_to_database
+        )
+        
+        full_result = {
+            'analysis': analysis_result,
+            'report': report_result,
+            'quality_check': quality_result,
+            'can_proceed': quality_result.get('can_proceed', True),
+            'block_reason': quality_result.get('block_reason', '')
+        }
+        
+        print("\n" + "="*60)
+        print("完整分析流程完成")
+        print("="*60)
+        
+        if not full_result['can_proceed']:
+            print(f"\n🚫 报告被拦截，无法继续。原因: {full_result['block_reason']}")
+        else:
+            print("\n✅ 分析和质控通过，报告可以继续。")
+        
+        return full_result
+    
+    def set_report_template(self, template_type: str) -> None:
+        """
+        设置报告模板类型
+        
+        Args:
+            template_type: 模板类型 ('chest_ct', 'abdomen_ct', 'neuro_mri', 'default')
+        """
+        self.report_generator.set_template(template_type)
+        print(f"报告模板已设置为: {template_type}")
+    
+    def get_report_from_database(self, report_db_id: int) -> Optional[Dict]:
+        """
+        从数据库获取报告
+        
+        Args:
+            report_db_id: 报告数据库ID
+            
+        Returns:
+            报告字典
+        """
+        return self.database.get_report(report_db_id)
+    
+    def get_quality_check_from_database(self, quality_check_id: int) -> Optional[Dict]:
+        """
+        从数据库获取质量检查记录
+        
+        Args:
+            quality_check_id: 质量检查记录ID
+            
+        Returns:
+            质量检查字典
+        """
+        return self.database.get_quality_check(quality_check_id)
+    
+    def resolve_quality_alert(self, alert_id: int, resolution_notes: str) -> bool:
+        """
+        解决质量警告
+        
+        Args:
+            alert_id: 警告ID
+            resolution_notes: 解决说明
+            
+        Returns:
+            是否成功
+        """
+        return self.database.resolve_alert(alert_id, resolution_notes)
 
 
 def main():
@@ -724,9 +1066,44 @@ def main():
     # 数据库查询
     db_parser = subparsers.add_parser('db-stats', help='查看数据库统计信息')
     
+    analyze_report_parser = subparsers.add_parser('analyze-report', help='完整分析：图像分析 + 报告生成 + 质量检查')
+    analyze_report_parser.add_argument('image_path', type=str, help='图像路径')
+    analyze_report_parser.add_argument('--model', type=str, default=None, help='模型路径')
+    analyze_report_parser.add_argument('--mask', type=str, default=None, help='真实掩膜路径')
+    analyze_report_parser.add_argument('--template', type=str, default='chest_ct', 
+                                        choices=['chest_ct', 'abdomen_ct', 'neuro_mri', 'default'],
+                                        help='报告模板类型')
+    analyze_report_parser.add_argument('--patient-id', type=str, default=None, help='患者ID')
+    analyze_report_parser.add_argument('--patient-name', type=str, default=None, help='患者姓名')
+    analyze_report_parser.add_argument('--study-type', type=str, default='CT', help='检查类型')
+    analyze_report_parser.add_argument('--no-heatmap', action='store_true', help='不生成热力图')
+    analyze_report_parser.add_argument('--no-save', action='store_true', help='不保存结果')
+    analyze_report_parser.add_argument('--no-db', action='store_true', help='不保存到数据库')
+    analyze_report_parser.add_argument('--device', type=str, default=None, help='计算设备 (cuda/cpu)')
+    
+    generate_report_parser = subparsers.add_parser('generate-report', help='从分析结果生成报告')
+    generate_report_parser.add_argument('--analysis-id', type=int, required=True, help='分析记录ID')
+    generate_report_parser.add_argument('--template', type=str, default='chest_ct',
+                                        choices=['chest_ct', 'abdomen_ct', 'neuro_mri', 'default'],
+                                        help='报告模板类型')
+    generate_report_parser.add_argument('--patient-id', type=str, default=None, help='患者ID')
+    generate_report_parser.add_argument('--patient-name', type=str, default=None, help='患者姓名')
+    
+    quality_check_parser = subparsers.add_parser('quality-check', help='执行质量检查')
+    quality_check_parser.add_argument('--analysis-id', type=int, required=True, help='分析记录ID')
+    quality_check_parser.add_argument('--report-id', type=int, default=None, help='报告记录ID')
+    quality_check_parser.add_argument('--connect-pacs', action='store_true', help='连接PACS系统进行校验')
+    
+    view_report_parser = subparsers.add_parser('view-report', help='查看报告')
+    view_report_parser.add_argument('report_id', type=int, help='报告数据库ID')
+    view_report_parser.add_argument('--full', action='store_true', help='显示完整报告内容')
+    
+    resolve_alert_parser = subparsers.add_parser('resolve-alert', help='解决质量警告')
+    resolve_alert_parser.add_argument('alert_id', type=int, help='警告ID')
+    resolve_alert_parser.add_argument('notes', type=str, help='解决说明')
+    
     args = parser.parse_args()
     
-    # 执行命令
     if args.command == 'analyze':
         system = MedicalImageAnalysisSystem(
             model_path=args.model,
@@ -749,6 +1126,207 @@ def main():
             print(f"  分割结果: {result['segmentation_path']}")
         if result['annotated_path']:
             print(f"  标注图像: {result['annotated_path']}")
+    
+    elif args.command == 'analyze-report':
+        system = MedicalImageAnalysisSystem(
+            model_path=args.model,
+            device=args.device
+        )
+        
+        patient_info = {}
+        if args.patient_id:
+            patient_info['id'] = args.patient_id
+        if args.patient_name:
+            patient_info['name'] = args.patient_name
+        
+        study_info = {}
+        if args.study_type:
+            study_info['study_type'] = args.study_type
+        
+        result = system.analyze_with_report(
+            image_path=args.image_path,
+            patient_info=patient_info if patient_info else None,
+            study_info=study_info if study_info else None,
+            template_type=args.template,
+            save_results=not args.no_save,
+            generate_heatmap=not args.no_heatmap,
+            ground_truth_mask=args.mask,
+            save_to_database=not args.no_db
+        )
+        
+        print("\n" + "="*60)
+        print("完整分析结果摘要:")
+        print("="*60)
+        
+        analysis = result.get('analysis', {})
+        report = result.get('report', {})
+        quality = result.get('quality_check', {})
+        
+        print(f"\n【图像分析】")
+        print(f"  图像路径: {analysis.get('image_path', 'N/A')}")
+        print(f"  病灶数量: {len(analysis.get('lesions', []))}")
+        if analysis.get('dice_score') is not None:
+            print(f"  Dice分数: {analysis['dice_score']:.4f}")
+        
+        print(f"\n【报告生成】")
+        print(f"  报告ID: {report.get('report_id', 'N/A')}")
+        print(f"  报告类型: {report.get('report_type', 'N/A')}")
+        if report.get('report_db_id'):
+            print(f"  数据库ID: {report['report_db_id']}")
+        
+        print(f"\n【质量检查】")
+        print(f"  整体状态: {quality.get('overall_status', 'N/A')}")
+        print(f"  一致性分数: {quality.get('overall_score', 1.0):.4f}")
+        print(f"  警告数量: {quality.get('total_alerts', 0)}")
+        print(f"    严重: {quality.get('critical_alerts_count', 0)}")
+        print(f"    错误: {quality.get('error_alerts_count', 0)}")
+        print(f"    警告: {quality.get('warning_alerts_count', 0)}")
+        print(f"    信息: {quality.get('info_alerts_count', 0)}")
+        
+        print(f"\n【放行状态】")
+        if result.get('can_proceed', True):
+            print("  ✅ 报告可以继续")
+        else:
+            print(f"  🚫 报告被拦截: {result.get('block_reason', '未知原因')}")
+    
+    elif args.command == 'generate-report':
+        system = MedicalImageAnalysisSystem()
+        
+        analysis_record = system.database.get_analysis_record(args.analysis_id)
+        if not analysis_record:
+            print(f"错误: 未找到分析记录 ID: {args.analysis_id}")
+            return
+        
+        patient_info = {}
+        if args.patient_id:
+            patient_info['id'] = args.patient_id
+        if args.patient_name:
+            patient_info['name'] = args.patient_name
+        
+        analysis_result = {
+            'record_id': args.analysis_id,
+            'lesions': analysis_record.get('lesions', []),
+            'image_path': analysis_record.get('image_path', ''),
+            'heatmap_path': analysis_record.get('heatmap_path'),
+            'fused_heatmap_path': analysis_record.get('fused_heatmap_path'),
+            'annotated_path': analysis_record.get('annotated_image_path')
+        }
+        
+        image_size_str = analysis_record.get('image_size')
+        if image_size_str:
+            try:
+                h, w = map(int, image_size_str.split(','))
+                analysis_result['original_size'] = (h, w)
+            except:
+                analysis_result['original_size'] = (0, 0)
+        else:
+            analysis_result['original_size'] = (0, 0)
+        
+        report = system.generate_report(
+            analysis_result=analysis_result,
+            patient_info=patient_info if patient_info else None,
+            template_type=args.template
+        )
+        
+        print(f"\n报告已生成:")
+        print(f"  报告ID: {report.get('report_id')}")
+        print(f"  数据库ID: {report.get('report_db_id')}")
+        print(f"  病灶数量: {report.get('num_lesions', 0)}")
+    
+    elif args.command == 'quality-check':
+        system = MedicalImageAnalysisSystem()
+        
+        analysis_record = system.database.get_analysis_record(args.analysis_id)
+        if not analysis_record:
+            print(f"错误: 未找到分析记录 ID: {args.analysis_id}")
+            return
+        
+        analysis_result = {
+            'record_id': args.analysis_id,
+            'lesions': analysis_record.get('lesions', [])
+        }
+        
+        image_size_str = analysis_record.get('image_size')
+        if image_size_str:
+            try:
+                h, w = map(int, image_size_str.split(','))
+                analysis_result['original_size'] = (h, w)
+            except:
+                analysis_result['original_size'] = (0, 0)
+        else:
+            analysis_result['original_size'] = (0, 0)
+        
+        report_data = None
+        if args.report_id:
+            report_data = system.database.get_report(args.report_id)
+        
+        quality_result = system.perform_quality_check(
+            analysis_result=analysis_result,
+            report_data=report_data,
+            connect_to_pacs=args.connect_pacs
+        )
+        
+        print(f"\n质量检查结果:")
+        print(f"  整体状态: {quality_result.get('overall_status', 'N/A')}")
+        print(f"  一致性分数: {quality_result.get('overall_score', 1.0):.4f}")
+        print(f"  警告数量: {quality_result.get('total_alerts', 0)}")
+        
+        if not quality_result.get('can_proceed', True):
+            print(f"\n🚫 报告被拦截: {quality_result.get('block_reason', '未知原因')}")
+    
+    elif args.command == 'view-report':
+        system = MedicalImageAnalysisSystem()
+        
+        report = system.database.get_report(args.report_id)
+        if not report:
+            print(f"错误: 未找到报告 ID: {args.report_id}")
+            return
+        
+        print("\n" + "="*60)
+        print(f"报告详情 (ID: {args.report_id})")
+        print("="*60)
+        
+        print(f"\n【基本信息】")
+        print(f"  报告ID: {report.get('report_id', 'N/A')}")
+        print(f"  报告类型: {report.get('report_type', 'N/A')}")
+        print(f"  检查类型: {report.get('study_type', 'N/A')}")
+        print(f"  患者ID: {report.get('patient_id', 'N/A')}")
+        print(f"  患者姓名: {report.get('patient_name', 'N/A')}")
+        print(f"  报告时间: {report.get('report_time', 'N/A')}")
+        
+        print(f"\n【病灶信息】")
+        print(f"  病灶数量: {report.get('num_lesions', 0)}")
+        print(f"  总病灶面积: {report.get('total_area', 0):.1f} 像素")
+        print(f"  总病灶面积: {report.get('total_area_cm2', 0):.2f} cm²")
+        
+        lesions = report.get('lesions', [])
+        if lesions:
+            print(f"\n【病灶列表】")
+            for i, lesion in enumerate(lesions, 1):
+                print(f"\n  病灶 {i}:")
+                print(f"    类型: {lesion.get('lesion_type', 'N/A')}")
+                print(f"    位置: {lesion.get('location', 'N/A')}")
+                print(f"    大小: {lesion.get('size_width', 0):.1f} x {lesion.get('size_height', 0):.1f} mm")
+                print(f"    面积: {lesion.get('area', 0):.1f} 像素")
+                print(f"    边界: {lesion.get('margin_description', 'N/A')}")
+                print(f"    强化: {lesion.get('enhancement_description', 'N/A')}")
+                if lesion.get('is_high_risk'):
+                    print(f"    ⚠️ 高风险病灶")
+        
+        if args.full and report.get('full_text'):
+            print(f"\n【完整报告】")
+            print(report.get('full_text'))
+    
+    elif args.command == 'resolve-alert':
+        system = MedicalImageAnalysisSystem()
+        
+        success = system.resolve_quality_alert(args.alert_id, args.notes)
+        
+        if success:
+            print(f"✅ 警告 {args.alert_id} 已标记为已解决")
+            print(f"   解决说明: {args.notes}")
+        else:
+            print(f"❌ 无法解决警告 {args.alert_id}")
     
     elif args.command == 'analyze-dir':
         system = MedicalImageAnalysisSystem(
@@ -797,6 +1375,12 @@ def main():
             print(f"  首次分析时间: {stats['first_analysis_time']}")
         if stats['last_analysis_time']:
             print(f"  最近分析时间: {stats['last_analysis_time']}")
+        
+        print(f"\n【报告统计】")
+        print(f"  总报告数: {stats.get('total_reports', 0)}")
+        print(f"  总质量检查数: {stats.get('total_quality_checks', 0)}")
+        print(f"  未解决警告数: {stats.get('unresolved_alerts', 0)}")
+        print(f"  被拦截报告数: {stats.get('blocked_reports', 0)}")
     
     else:
         parser.print_help()

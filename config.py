@@ -1,41 +1,60 @@
 import os
 
 class Config:
-    # 项目根目录
     ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
     
-    # 数据目录
     DATA_DIR = os.path.join(ROOT_DIR, 'data')
     INPUT_DIR = os.path.join(DATA_DIR, 'input')
     OUTPUT_DIR = os.path.join(DATA_DIR, 'output')
     
-    # 模型目录
     MODEL_DIR = os.path.join(ROOT_DIR, 'models')
     WEIGHTS_DIR = os.path.join(MODEL_DIR, 'weights')
     
-    # 数据库配置
+    REPORTS_DIR = os.path.join(OUTPUT_DIR, 'reports')
+    REPORTS_JSON_DIR = os.path.join(REPORTS_DIR, 'json')
+    REPORTS_TEXT_DIR = os.path.join(REPORTS_DIR, 'text')
+    
     DB_PATH = os.path.join(ROOT_DIR, 'analysis_records.db')
     
-    # 图像配置
     IMAGE_SIZE = (256, 256)
-    NUM_CLASSES = 2  # 背景和病灶
-    IN_CHANNELS = 1  # 灰度图
+    NUM_CLASSES = 2
+    IN_CHANNELS = 1
     
-    # 训练配置
     BATCH_SIZE = 8
     LEARNING_RATE = 1e-4
     NUM_EPOCHS = 100
-    DEVICE = 'cuda'  # 或 'cpu'
+    DEVICE = 'cuda'
     
-    # MABA网络配置
     MABA_EMBED_DIM = 64
     MABA_NUM_HEADS = 4
     MABA_NUM_LAYERS = 3
     
-    # 热力图配置
-    HEATMAP_ALPHA = 0.5  # 热力图透明度
+    HEATMAP_ALPHA = 0.5
     
-    # 创建必要的目录
+    PACS_AE_TITLE = 'MEDINCE'
+    PACS_SERVER_AE_TITLE = 'PACS'
+    PACS_HOST = 'localhost'
+    PACS_PORT = 11112
+    PACS_CONNECTION_TIMEOUT = 30
+    PACS_USE_MOCK = True
+    
+    PIXEL_SPACING = (0.5, 0.5)
+    SLICE_THICKNESS = 5.0
+    
+    DEFAULT_REPORT_TEMPLATE = 'chest_ct'
+    DEFAULT_STUDY_TYPE = 'CT'
+    DEFAULT_ANATOMICAL_REGION = 'chest'
+    
+    MEASUREMENT_ERROR_THRESHOLD = 0.05
+    
+    AUTO_BLOCK_ON_CRITICAL = True
+    AUTO_BLOCK_ON_MEASUREMENT_ERROR = True
+    AUTO_BLOCK_ON_MISSING_LESION = True
+    MIN_LESION_AREA_FOR_BLOCKING = 100
+    
+    LOCATION_OVERLAP_THRESHOLD = 0.3
+    MIN_LESION_AREA = 10
+    
     @staticmethod
     def create_directories():
         directories = [
@@ -43,7 +62,10 @@ class Config:
             Config.INPUT_DIR,
             Config.OUTPUT_DIR,
             Config.MODEL_DIR,
-            Config.WEIGHTS_DIR
+            Config.WEIGHTS_DIR,
+            Config.REPORTS_DIR,
+            Config.REPORTS_JSON_DIR,
+            Config.REPORTS_TEXT_DIR
         ]
         for directory in directories:
             os.makedirs(directory, exist_ok=True)
